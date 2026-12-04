@@ -17,13 +17,14 @@ import akka.projection.internal.ManagementState
 import akka.projection.r2dbc.R2dbcTimestampOffsetStoreSpec.TestTimestampSourceProvider
 import akka.projection.r2dbc.internal.OffsetPidSeqNr
 import akka.projection.r2dbc.internal.R2dbcOffsetStore
+import akka.projection.r2dbc.internal.SqlIdentifiers
 import com.typesafe.config.Config
 import com.typesafe.config.ConfigFactory
 import com.typesafe.config.ConfigValueFactory
 import org.scalatest.wordspec.AnyWordSpecLike
 
 object H2SchemaOffsetStoreSpec {
-  val schema = "projection_schema"
+  val schema = "Projection-Schema" // only valid when quoted
 
   // the projection tables only exist in the schema, so any statement not using it fails
   val config: Config = {
@@ -39,8 +40,13 @@ object H2SchemaOffsetStoreSpec {
       .withFallback(ConfigFactory.parseResources("h2-default-projection-schema.conf"))
       .withFallback(TestConfig.config)
       .resolve()
-    val schemaDdl = s"CREATE SCHEMA IF NOT EXISTS $schema;\n" +
-      base.getString("akka.projection.r2dbc.default-h2-schema").replace("akka_projection_", s"$schema.akka_projection_")
+    val quotedSchema = SqlIdentifiers.quote(schema)
+    // start of the quoted table names in the default schema
+    val tablePrefix = "\"akka_projection_"
+    val schemaDdl = s"CREATE SCHEMA IF NOT EXISTS $quotedSchema;\n" +
+      base
+        .getString("akka.projection.r2dbc.default-h2-schema")
+        .replace(tablePrefix, quotedSchema + "." + tablePrefix)
     base.withValue(
       "akka.persistence.r2dbc.connection-factory.additional-init",
       ConfigValueFactory.fromAnyRef(schemaDdl))

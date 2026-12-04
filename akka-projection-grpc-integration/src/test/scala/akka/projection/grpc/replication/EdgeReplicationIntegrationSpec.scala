@@ -4,6 +4,7 @@
 
 package akka.projection.grpc.replication
 
+import java.util.Locale
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
@@ -65,7 +66,7 @@ object EdgeReplicationIntegrationSpec {
           }
         }
         akka.projection.r2dbc.offset-store {
-          timestamp-offset-table = "akka_projection_timestamp_offset_store_${dc.id}"
+          timestamp-offset-table = "akka_projection_timestamp_offset_store_${dc.id.toLowerCase(Locale.ROOT)}"
         }
         akka.remote.artery.canonical.host = "127.0.0.1"
         akka.remote.artery.canonical.port = 0

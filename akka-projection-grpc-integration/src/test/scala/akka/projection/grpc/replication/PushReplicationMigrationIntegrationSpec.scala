@@ -4,6 +4,7 @@
 
 package akka.projection.grpc.replication
 
+import java.util.Locale
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.duration.DurationInt
@@ -42,7 +43,7 @@ object PushReplicationMigrationIntegrationSpec {
     val journalTable = if (dc == ReplicaId.empty) "event_journal" else s"event_journal_${dc.id}"
     val timestampOffsetTable =
       if (dc == ReplicaId.empty) "akka_projection_timestamp_offset_store"
-      else s"akka_projection_timestamp_offset_store_${dc.id}"
+      else s"akka_projection_timestamp_offset_store_${dc.id.toLowerCase(Locale.ROOT)}"
     ConfigFactory.parseString(s"""
        akka.actor.provider = cluster
        akka.http.server.preview.enable-http2 = on
