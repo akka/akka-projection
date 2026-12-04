@@ -57,6 +57,24 @@ The table below shows `akka-projection-r2dbc`'s direct dependencies, and the sec
 The `akka_projection_offset_store`, `akka_projection_timestamp_offset_store` and `akka_projection_management` tables
 need to be created in the configured database:
 
+@@@ warning { title="Schema and table names are quoted" }
+The configured schema and table names of the offset store are quoted in all queries, so they are case sensitive. This
+is a potentially breaking change when upgrading from Akka Projection 1.7.2 or earlier. It applies to
+`akka.projection.r2dbc.offset-store.schema`, `offset-table`, `timestamp-offset-table` and `management-table`.
+
+* Postgres and Yugabyte fold unquoted names to lower case. If a configured name contains upper case letters, change
+  the configuration to use lower case, unless the table was created with a quoted name.
+* H2 folds unquoted names to upper case. **Existing H2 file databases are affected even with the default
+  configuration.** To keep the existing offsets, configure the upper case names, such as
+  `offset-table = "AKKA_PROJECTION_OFFSET_STORE"`, `timestamp-offset-table = "AKKA_PROJECTION_TIMESTAMP_OFFSET_STORE"`
+  and `management-table = "AKKA_PROJECTION_MANAGEMENT"`, and the upper case schema name if a schema is used.
+  Otherwise the existing offsets are not found, and projections start from the beginning.
+* If you define the H2 tables yourself, rather than using the pre-packaged schema, quote the names in your
+  `CREATE TABLE` statements or configure upper case names.
+* Remove quotes that are included in the configured names, and use the `schema` setting instead of a schema prefix in
+  a table name.
+@@@
+
 @@@ warning { title="SQL Server support removed" }
 The SQL Server dialect has been removed, because the underlying R2DBC driver never became stable. `dialect = "sqlserver"`
 is rejected as an unknown dialect at startup. Stay on Akka Projection 1.6.25 if you need SQL Server.

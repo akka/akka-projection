@@ -13,6 +13,7 @@ import scala.concurrent.duration._
 import scala.jdk.DurationConverters._
 
 import akka.actor.typed.ActorSystem
+import akka.projection.r2dbc.internal.SqlIdentifiers
 import com.typesafe.config.Config
 import io.r2dbc.spi.ConnectionFactory
 
@@ -139,9 +140,9 @@ final class R2dbcProjectionSettings private (
     val acceptWhenPreviousTimestampBefore: Option[Instant],
     val acceptSequenceNumberResetAfter: Option[JDuration]) {
 
-  val offsetTableWithSchema: String = schema.map(_ + ".").getOrElse("") + offsetTable
-  val timestampOffsetTableWithSchema: String = schema.map(_ + ".").getOrElse("") + timestampOffsetTable
-  val managementTableWithSchema: String = schema.map(_ + ".").getOrElse("") + managementTable
+  val offsetTableWithSchema: String = SqlIdentifiers.qualified(schema, offsetTable)
+  val timestampOffsetTableWithSchema: String = SqlIdentifiers.qualified(schema, timestampOffsetTable)
+  val managementTableWithSchema: String = SqlIdentifiers.qualified(schema, managementTable)
 
   def isOffsetTableDefined: Boolean = offsetTable.nonEmpty
 
