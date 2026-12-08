@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS event_journal(
   slice INT NOT NULL,
-  entity_type VARCHAR(255) NOT NULL,
-  persistence_id VARCHAR(255) NOT NULL,
+  entity_type VARCHAR(255) COLLATE "C" NOT NULL,
+  persistence_id VARCHAR(255) COLLATE "C" NOT NULL,
   seq_nr BIGINT NOT NULL,
   db_timestamp timestamp with time zone NOT NULL,
 
@@ -25,8 +25,8 @@ CREATE INDEX IF NOT EXISTS event_journal_slice_idx ON event_journal(slice, entit
 
 CREATE TABLE IF NOT EXISTS snapshot(
   slice INT NOT NULL,
-  entity_type VARCHAR(255) NOT NULL,
-  persistence_id VARCHAR(255) NOT NULL,
+  entity_type VARCHAR(255) COLLATE "C" NOT NULL,
+  persistence_id VARCHAR(255) COLLATE "C" NOT NULL,
   seq_nr BIGINT NOT NULL,
   db_timestamp timestamp with time zone,
   write_timestamp BIGINT NOT NULL,
@@ -44,8 +44,8 @@ CREATE TABLE IF NOT EXISTS snapshot(
 -- // #queryableColumn
 CREATE TABLE IF NOT EXISTS durable_state (
   slice INT NOT NULL,
-  entity_type VARCHAR(255) NOT NULL,
-  persistence_id VARCHAR(255) NOT NULL,
+  entity_type VARCHAR(255) COLLATE "C" NOT NULL,
+  persistence_id VARCHAR(255) COLLATE "C" NOT NULL,
   revision BIGINT NOT NULL,
   db_timestamp timestamp with time zone NOT NULL,
 
@@ -67,10 +67,10 @@ CREATE INDEX IF NOT EXISTS durable_state_drone_location_idx ON durable_state(loc
 
 -- Timestamp based offsets are stored in this table.
 CREATE TABLE IF NOT EXISTS akka_projection_timestamp_offset_store (
-  projection_name VARCHAR(255) NOT NULL,
-  projection_key VARCHAR(255) NOT NULL,
+  projection_name VARCHAR(255) COLLATE "C" NOT NULL,
+  projection_key VARCHAR(255) COLLATE "C" NOT NULL,
   slice INT NOT NULL,
-  persistence_id VARCHAR(255) NOT NULL,
+  persistence_id VARCHAR(255) COLLATE "C" NOT NULL,
   seq_nr BIGINT NOT NULL,
   -- timestamp_offset is the db_timestamp of the original event
   timestamp_offset timestamp with time zone NOT NULL,
@@ -81,8 +81,8 @@ CREATE TABLE IF NOT EXISTS akka_projection_timestamp_offset_store (
 );
 
 CREATE TABLE IF NOT EXISTS akka_projection_management (
-  projection_name VARCHAR(255) NOT NULL,
-  projection_key VARCHAR(255) NOT NULL,
+  projection_name VARCHAR(255) COLLATE "C" NOT NULL,
+  projection_key VARCHAR(255) COLLATE "C" NOT NULL,
   paused BOOLEAN NOT NULL,
   last_updated BIGINT NOT NULL,
   PRIMARY KEY(projection_name, projection_key)
