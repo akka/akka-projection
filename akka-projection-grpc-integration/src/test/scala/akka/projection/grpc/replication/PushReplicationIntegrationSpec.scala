@@ -4,6 +4,7 @@
 
 package akka.projection.grpc.replication
 
+import java.util.Locale
 import akka.actor.testkit.typed.scaladsl.ActorTestKit
 import akka.actor.testkit.typed.scaladsl.LogCapturing
 import akka.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
@@ -60,7 +61,7 @@ object PushReplicationIntegrationSpec {
           }
         }
         akka.projection.r2dbc.offset-store {
-          timestamp-offset-table = "akka_projection_timestamp_offset_store_${dc.id}"
+          timestamp-offset-table = "akka_projection_timestamp_offset_store_${dc.id.toLowerCase(Locale.ROOT)}"
         }
         akka.remote.artery.canonical.host = "127.0.0.1"
         akka.remote.artery.canonical.port = 0
