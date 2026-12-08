@@ -106,6 +106,9 @@ private[akka] object EventPusher {
             }
           }
 
+          // no consumer metadata when pushing, the pusher is created for a specific consumer
+          val producerFilter = eps.producerFilter
+
           Flow[(EventEnvelope[Event], ProjectionContext)]
             .mapAsync(eps.settings.transformationParallelism) {
               case (envelope, projectionContext) =>
@@ -116,7 +119,7 @@ private[akka] object EventPusher {
                   }
 
                 val filteredTransformed =
-                  if (replicatedEventOriginFilter(envelopeWithMetadata) && eps.producerFilter(
+                  if (replicatedEventOriginFilter(envelopeWithMetadata) && producerFilter(
                         envelopeWithMetadata.asInstanceOf[EventEnvelope[Any]]) &&
                       consumerFilter.matches(envelopeWithMetadata)) {
                     if (logger.isTraceEnabled())

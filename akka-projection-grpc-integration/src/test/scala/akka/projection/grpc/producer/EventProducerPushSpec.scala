@@ -170,14 +170,14 @@ class EventProducerPushSpec(testContainerConf: TestContainerConf)
       // #producerSetup
       val eventProducer = EventProducerPush[String](
         originId = producerOriginId,
-        eventProducerSource = EventProducerSource[String](
+        eventProducerSource = EventProducerSource(
           entityType,
           streamId,
           // wire protocol is protobuf StringValue messages rather than Akka serialization format for String
           EventProducer.Transformation.empty.registerMapper[String, StringValue](s => Some(StringValue(s))),
-          EventProducerSettings(system),
-          // no veggies allowed
-          producerFilter = envelope => !veggies(envelope.event)),
+          EventProducerSettings(system))
+        // no veggies allowed
+          .withProducerFilter[String](envelope => !veggies(envelope.event)),
         connectionMetadata = authMetadata,
         GrpcClientSettings.connectToServiceAt("localhost", grpcPort).withTls(false))
       // #producerSetup
