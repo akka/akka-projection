@@ -49,7 +49,7 @@ object Dependencies {
 
     val slick = "3.6.1"
     val scalaTest = "3.2.20"
-    val testContainers = "1.19.3"
+    val testContainers = "1.21.4"
     val junit = "4.13.2"
     val jacksonDatabind = "2.21.8" // this should match the version of jackson used by akka-serialization-jackson
   }
