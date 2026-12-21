@@ -17,6 +17,7 @@ import scala.collection.immutable
 import scala.collection.immutable.TreeSet
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
+import scala.util.control.NonFatal
 import akka.Done
 import akka.NotUsed
 import akka.actor.Cancellable
@@ -232,6 +233,35 @@ private[projection] object R2dbcOffsetStore {
   }
 
   final class AttemptToUseStoppedOffsetStore(message: String) extends RuntimeException(message)
+
+  private def createDao(
+      projectionId: ProjectionId,
+      uuid: String,
+      sourceProvider: Option[BySlicesSourceProvider],
+      system: ActorSystem[_],
+      settings: R2dbcProjectionSettings,
+      r2dbcExecutor: R2dbcExecutor): OffsetStoreDao = {
+    val persistenceExt = Persistence(system)
+    val (minSlice, maxSlice) = sourceProvider match {
+      case Some(provider) => (provider.minSlice, provider.maxSlice)
+      case None           => (0, persistenceExt.numberOfSlices - 1)
+    }
+    val logPrefix = s"${projectionId.name} [$minSlice-$maxSlice]${CorrelationId.toCorrelationLogText(uuid)}:"
+    val dialectName = system.settings.config.getConfig(settings.useConnectionFactory).getString("dialect")
+    val dialect =
+      dialectName match {
+        case "postgres" => PostgresDialect
+        case "yugabyte" => YugabyteDialect
+        case "h2"       => H2Dialect
+        case unknown =>
+          throw new IllegalArgumentException(
+            s"[$unknown] is not a dialect supported by this version of Akka Projection R2DBC")
+      }
+    LoggerFactory
+      .getLogger(classOf[R2dbcOffsetStore])
+      .debug("{} Offset store created, with dialect [{}]", logPrefix, dialectName)
+    dialect.createOffsetStoreDao(settings, sourceProvider, system, r2dbcExecutor, projectionId)
+  }
 }
 
 /**
@@ -245,7 +275,26 @@ private[projection] class R2dbcOffsetStore(
     system: ActorSystem[_],
     val settings: R2dbcProjectionSettings,
     r2dbcExecutor: R2dbcExecutor,
-    clock: Clock = Clock.systemUTC()) {
+    val dao: OffsetStoreDao,
+    clock: Clock) {
+
+  private[projection] def this(
+      projectionId: ProjectionId,
+      uuid: String,
+      sourceProvider: Option[BySlicesSourceProvider],
+      system: ActorSystem[_],
+      settings: R2dbcProjectionSettings,
+      r2dbcExecutor: R2dbcExecutor,
+      clock: Clock = Clock.systemUTC()) =
+    this(
+      projectionId,
+      uuid,
+      sourceProvider,
+      system,
+      settings,
+      r2dbcExecutor,
+      R2dbcOffsetStore.createDao(projectionId, uuid, sourceProvider, system, settings, r2dbcExecutor),
+      clock)
 
   import R2dbcOffsetStore._
 
@@ -264,21 +313,6 @@ private[projection] class R2dbcOffsetStore(
   private val offsetSerialization = new OffsetSerialization(system)
   import offsetSerialization.fromStorageRepresentation
   import offsetSerialization.toStorageRepresentation
-
-  val dao: OffsetStoreDao = {
-    val dialectName = system.settings.config.getConfig(settings.useConnectionFactory).getString("dialect")
-    val dialect =
-      dialectName match {
-        case "postgres" => PostgresDialect
-        case "yugabyte" => YugabyteDialect
-        case "h2"       => H2Dialect
-        case unknown =>
-          throw new IllegalArgumentException(
-            s"[$unknown] is not a dialect supported by this version of Akka Projection R2DBC")
-      }
-    logger.debug("{} Offset store created, with dialect [{}]", logPrefix, dialectName)
-    dialect.createOffsetStoreDao(settings, sourceProvider, system, r2dbcExecutor, projectionId)
-  }
 
   private[projection] implicit val executionContext: ExecutionContext = system.executionContext
 
@@ -867,103 +901,114 @@ private[projection] class R2dbcOffsetStore(
     val pid = recordWithOffset.record.pid
     val seqNr = recordWithOffset.record.seqNr
 
-    load(pid).flatMap { currentState =>
-      val duplicate = currentState.isDuplicate(recordWithOffset.record, settings.acceptSequenceNumberResetAfter)
+    // The logic operating on the current state only requires a record for that pid in state when
+    // the pid is not inflight OR the incoming record resets the sequence number
+    val mightBeReset = (seqNr == 1) && settings.acceptSequenceNumberResetAfter.isDefined
+    val currentStateFut =
+      if (mightBeReset || !currentInflight.contains(pid)) load(pid)
+      else Future.successful(state.get())
 
-      if (duplicate) {
-        logger.trace("{} Filtering out duplicate sequence number [{}] for pid [{}]", logPrefix, seqNr, pid)
-        // also move latest seen forward, for adopting foreign offsets on replay of duplicates
-        if (hasForeignOffsets()) updateLatestSeen(recordWithOffset.offset.timestamp)
-        FutureDuplicate
-      } else if (recordWithOffset.strictSeqNr) {
-        // strictSeqNr == true is for event sourced
-        val prevSeqNr = currentInflight.getOrElse(pid, currentState.byPid.get(pid).map(_.seqNr).getOrElse(0L))
+    currentStateFut.flatMap { currentState =>
+      try {
+        val duplicate = currentState.isDuplicate(recordWithOffset.record, settings.acceptSequenceNumberResetAfter)
 
-        def logUnexpected(): Unit = {
-          if (recordWithOffset.fromPubSub)
-            logger.debug(
-              "{} Rejecting pub-sub envelope, unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
-              logPrefix,
-              seqNr,
-              pid,
-              prevSeqNr,
-              recordWithOffset.offset)
-          else if (!recordWithOffset.fromBacktracking)
-            logger.debug(
-              "{} Rejecting unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
-              logPrefix,
-              seqNr,
-              pid,
-              prevSeqNr,
-              recordWithOffset.offset)
-          else
-            logger.warn(
-              "{} Rejecting unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
-              logPrefix,
-              seqNr,
-              pid,
-              prevSeqNr,
-              recordWithOffset.offset)
-        }
-
-        if (prevSeqNr > 0) {
-          // expecting seqNr to be +1 of previously known
-          val ok = seqNr == prevSeqNr + 1
-          // detect reset of sequence number (for example, if events were deleted and then pid was recreated)
-          val seqNrReset = (seqNr == 1) && currentState.byPid.get(pid).exists { existingRecord =>
-              settings.acceptSequenceNumberResetAfter.exists { acceptAfter =>
-                Validation.acceptReset(recordWithOffset.record, existingRecord, acceptAfter)
-              }
-            }
-          if (ok || seqNrReset) {
-            FutureAccepted
-          } else if (seqNr <= currentInflight.getOrElse(pid, 0L)) {
-            // currentInFlight contains those that have been processed or about to be processed in Flow,
-            // but offset not saved yet => ok to handle as duplicate
-            logger.trace(
-              "{} Filtering out duplicate in-flight sequence number [{}] for pid [{}]",
-              logPrefix,
-              seqNr,
-              pid)
-            FutureDuplicate
-          } else if (!recordWithOffset.fromBacktracking) {
-            // Rejected will trigger replay of missed events, if replay-on-rejected-sequence-numbers is enabled
-            // and SourceProvider supports it.
-            logUnexpected()
-            FutureRejectedSeqNr
-          } else {
-            // Rejected will trigger replay of missed events, if replay-on-rejected-sequence-numbers is enabled
-            // and SourceProvider supports it.
-            // Otherwise this will result in projection restart (with normal configuration).
-            logUnexpected()
-            // This will result in projection restart (with normal configuration)
-            FutureRejectedBacktrackingSeqNr
-          }
-        } else if (seqNr == 1) {
-          // always accept first event if no other event for that pid has been seen
-          FutureAccepted
-        } else {
-          validateEventTimestamp(currentState, recordWithOffset)
-        }
-      } else {
-        // strictSeqNr == false is for durable state, AllowSeqNrGapsMetadata, snapshots, or heartbeats
-        // where each revision might not be visible
-        val prevSeqNr = currentInflight.getOrElse(pid, currentState.byPid.get(pid).map(_.seqNr).getOrElse(0L))
-        val ok = seqNr > prevSeqNr
-
-        if (ok) {
-          FutureAccepted
-        } else {
-          logger.trace(
-            "{} Filtering out duplicate sequence number [{}] for pid [{}], previous sequence number [{}]",
-            logPrefix,
-            seqNr,
-            pid,
-            prevSeqNr)
+        if (duplicate) {
+          logger.trace("{} Filtering out duplicate sequence number [{}] for pid [{}]", logPrefix, seqNr, pid)
+          // also move latest seen forward, for adopting foreign offsets on replay of duplicates
+          if (hasForeignOffsets()) updateLatestSeen(recordWithOffset.offset.timestamp)
           FutureDuplicate
+        } else if (recordWithOffset.strictSeqNr) {
+          // strictSeqNr == true is for event sourced
+          val prevSeqNr = currentInflight.getOrElse(pid, currentState.byPid.get(pid).map(_.seqNr).getOrElse(0L))
+
+          def logUnexpected(): Unit = {
+            if (recordWithOffset.fromPubSub)
+              logger.debug(
+                "{} Rejecting pub-sub envelope, unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
+                logPrefix,
+                seqNr,
+                pid,
+                prevSeqNr,
+                recordWithOffset.offset)
+            else if (!recordWithOffset.fromBacktracking)
+              logger.debug(
+                "{} Rejecting unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
+                logPrefix,
+                seqNr,
+                pid,
+                prevSeqNr,
+                recordWithOffset.offset)
+            else
+              logger.warn(
+                "{} Rejecting unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
+                logPrefix,
+                seqNr,
+                pid,
+                prevSeqNr,
+                recordWithOffset.offset)
+          }
+
+          if (prevSeqNr > 0) {
+            // expecting seqNr to be +1 of previously known
+            val ok = seqNr == prevSeqNr + 1
+            // detect reset of sequence number (for example, if events were deleted and then pid was recreated)
+            val seqNrReset = (seqNr == 1) && currentState.byPid.get(pid).exists { existingRecord =>
+                settings.acceptSequenceNumberResetAfter.exists { acceptAfter =>
+                  Validation.acceptReset(recordWithOffset.record, existingRecord, acceptAfter)
+                }
+              }
+            if (ok || seqNrReset) {
+              FutureAccepted
+            } else if (seqNr <= currentInflight.getOrElse(pid, 0L)) {
+              // currentInFlight contains those that have been processed or about to be processed in Flow,
+              // but offset not saved yet => ok to handle as duplicate
+              logger.trace(
+                "{} Filtering out duplicate in-flight sequence number [{}] for pid [{}]",
+                logPrefix,
+                seqNr,
+                pid)
+              FutureDuplicate
+            } else if (!recordWithOffset.fromBacktracking) {
+              // Rejected will trigger replay of missed events, if replay-on-rejected-sequence-numbers is enabled
+              // and SourceProvider supports it.
+              logUnexpected()
+              FutureRejectedSeqNr
+            } else {
+              // Rejected will trigger replay of missed events, if replay-on-rejected-sequence-numbers is enabled
+              // and SourceProvider supports it.
+              // Otherwise this will result in projection restart (with normal configuration).
+              logUnexpected()
+              // This will result in projection restart (with normal configuration)
+              FutureRejectedBacktrackingSeqNr
+            }
+          } else if (seqNr == 1) {
+            // always accept first event if no other event for that pid has been seen
+            FutureAccepted
+          } else {
+            validateEventTimestamp(currentState, recordWithOffset)
+          }
+        } else {
+          // strictSeqNr == false is for durable state, AllowSeqNrGapsMetadata, snapshots, or heartbeats
+          // where each revision might not be visible
+          val prevSeqNr = currentInflight.getOrElse(pid, currentState.byPid.get(pid).map(_.seqNr).getOrElse(0L))
+          val ok = seqNr > prevSeqNr
+
+          if (ok) {
+            FutureAccepted
+          } else {
+            logger.trace(
+              "{} Filtering out duplicate sequence number [{}] for pid [{}], previous sequence number [{}]",
+              logPrefix,
+              seqNr,
+              pid,
+              prevSeqNr)
+            FutureDuplicate
+          }
         }
+      } catch {
+        case NonFatal(ex) => Future.failed(ex)
       }
-    }
+    }(ExecutionContext.parasitic)
   }
 
   private def validateEventTimestamp(currentState: State, recordWithOffset: RecordWithOffset) = {
