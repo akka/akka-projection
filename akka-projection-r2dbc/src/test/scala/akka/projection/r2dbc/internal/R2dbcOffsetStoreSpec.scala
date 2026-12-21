@@ -139,14 +139,17 @@ class R2dbcOffsetStoreSpec
 
   implicit val ec: ExecutionContext = system.executionContext
 
+  private def createOffsetStore(
+      settings: R2dbcProjectionSettings = baseSettings): (R2dbcOffsetStore, ProbeStubOffsetStoreDao) = {
+    val dao = new ProbeStubOffsetStoreDao(testKit)
+    val offsetStore = new R2dbcOffsetStore(projectionId, uuid(), None, system, settings, null, dao, Clock.systemUTC())
+    (offsetStore, dao)
+  }
+
   "An R2dbcOffsetStore" should {
     "not load when validating in-flight pid unless sequence number reset is possible" in {
-      val clock = Clock.systemUTC()
-      val startTime = clock.instant()
-
-      val dao = new ProbeStubOffsetStoreDao(testKit)
-
-      val offsetStore = new R2dbcOffsetStore(projectionId, uuid(), None, system, baseSettings, null, dao, clock)
+      val startTime = Instant.now()
+      val (offsetStore, dao) = createOffsetStore()
 
       val t0 = startTime.minusSeconds(3610)
       val offset0 = TimestampOffset(t0, Map("p1" -> 1L))
@@ -187,12 +190,9 @@ class R2dbcOffsetStoreSpec
     }
 
     "load only once in validateAll for multiple envelopes of the same uncached pid" in {
-      val clock = Clock.systemUTC()
-      val t0 = clock.instant()
-
-      val dao = new ProbeStubOffsetStoreDao(testKit)
+      val t0 = Instant.now()
       val settingsNoReset = R2dbcProjectionSettings(config.getConfig("akka.projection.r2dbc"))
-      val offsetStore = new R2dbcOffsetStore(projectionId, uuid(), None, system, settingsNoReset, null, dao, clock)
+      val (offsetStore, dao) = createOffsetStore(settings = settingsNoReset)
 
       val env1 =
         EventEnvelope(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1, "e1", t0.toEpochMilli, "", dao.sliceFor("p1"))
@@ -227,11 +227,8 @@ class R2dbcOffsetStoreSpec
     }
 
     "not load when validating in-flight durable state pid" in {
-      val clock = Clock.systemUTC()
-      val t0 = clock.instant()
-
-      val dao = new ProbeStubOffsetStoreDao(testKit)
-      val offsetStore = new R2dbcOffsetStore(projectionId, uuid(), None, system, baseSettings, null, dao, clock)
+      val t0 = Instant.now()
+      val (offsetStore, dao) = createOffsetStore()
 
       val chg1 = new UpdatedDurableState("p1", 1L, "v1", TimestampOffset(t0, Map("p1" -> 1L)), t0.toEpochMilli)
       val chg3 =
