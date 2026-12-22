@@ -32,6 +32,7 @@ import akka.persistence.query.TimestampOffset
 import akka.persistence.query.UpdatedDurableState
 import akka.persistence.query.typed.EventEnvelope
 import akka.persistence.r2dbc.internal.R2dbcExecutor
+import akka.projection.BySlicesSourceProvider
 import akka.projection.ProjectionId
 import akka.projection.internal.ManagementState
 import akka.projection.internal.OffsetSerialization
@@ -176,7 +177,8 @@ object R2dbcOffsetStoreSpec {
       pid.foreach { p => probesByPid.putIfAbsent(p, TestProbe()) }
     }
 
-    override def readTimestampOffset(slice: Int): Future[immutable.IndexedSeq[RecordWithProjectionKey]] = ???
+    override def readTimestampOffset(slice: Int): Future[immutable.IndexedSeq[RecordWithProjectionKey]] =
+      Future.successful(Vector.empty)
 
     override def readTimestampOffset(slice: Int, pid: String): Future[Option[Record]] = {
       val reified = LoadTimestampOffset(Promise())
@@ -255,14 +257,14 @@ class R2dbcOffsetStoreSpec
 
   private def createOffsetStore(
       settings: R2dbcProjectionSettings = baseSettings,
-      executorFactory: StubR2dbcExecutorFactory = new StubR2dbcExecutorFactory(testKit))
-      : (R2dbcOffsetStore, ProbeStubOffsetStoreDao) = {
+      executorFactory: StubR2dbcExecutorFactory = new StubR2dbcExecutorFactory(testKit),
+      sourceProvider: Option[BySlicesSourceProvider] = None): (R2dbcOffsetStore, ProbeStubOffsetStoreDao) = {
     val dao = new ProbeStubOffsetStoreDao(testKit)
     val offsetStore =
       new R2dbcOffsetStore(
         projectionId,
         uuid(),
-        None,
+        sourceProvider,
         system,
         settings,
         executorFactory.executor,
@@ -277,15 +279,16 @@ class R2dbcOffsetStoreSpec
       val (offsetStore, dao) = createOffsetStore()
 
       val offset0 = TimestampOffset(t0, Map("p1" -> 21L))
-      dao.initializeProbes(Some("p1"))
-      dao.initializeProbes(Some("p2"))
+      Seq("p1", "p2", "p3").foreach(pid => dao.initializeProbes(Some(pid)))
 
       val saveFuture = offsetStore.saveOffset(OffsetPidSeqNr(offset0, "p1", 21))
       val loadFromSave = dao.probesByPid.get("p1").expectMessageType[LoadTimestampOffsetInTx]
 
-      // load of p2 starts immediately without waiting for save of p1
-      val loadFuture = offsetStore.load("p2")
+      // loads of p2 (will return Some) and p3 (will return None) start immediately without waiting for save of p1
+      val loadP2Future = offsetStore.load("p2")
+      val loadP3Future = offsetStore.load("p3")
       val p2LoadCmd = dao.probesByPid.get("p2").expectMessageType[LoadTimestampOffset]
+      val p3LoadCmd = dao.probesByPid.get("p3").expectMessageType[LoadTimestampOffset]
 
       // complete save of p1 first (saveCounter advances 0 -> 1)
       loadFromSave.promise.success(Some(Record(dao.sliceFor("p1"), "p1", 20, t0.minusSeconds(10))))
@@ -294,12 +297,18 @@ class R2dbcOffsetStoreSpec
       insertOffset.promise.success(1L)
       saveFuture.futureValue shouldBe Done
 
-      // complete p2 load after the single intervening save: merges in memory without retrying DB read
+      // complete p2 (Some) and p3 (None) loads after the single intervening save: neither retries DB read
       p2LoadCmd.promise.success(Some(Record(dao.sliceFor("p2"), "p2", 123, t0.minusSeconds(87654))))
-      val loadedState = loadFuture.futureValue
-      loadedState.byPid("p1").seqNr shouldBe 21
-      loadedState.byPid("p2").seqNr shouldBe 123
+      val loadedP2State = loadP2Future.futureValue
+      loadedP2State.byPid("p1").seqNr shouldBe 21
+      loadedP2State.byPid("p2").seqNr shouldBe 123
       dao.probesByPid.get("p2").expectNoMessage(30.millis)
+
+      p3LoadCmd.promise.success(None)
+      val loadedP3State = loadP3Future.futureValue
+      loadedP3State.byPid("p1").seqNr shouldBe 21
+      (loadedP3State.byPid shouldNot contain).key("p3")
+      dao.probesByPid.get("p3").expectNoMessage(30.millis)
     }
 
     "return newly saved record without retrying I/O when load overlaps with a single save of the same pid" in {
@@ -328,15 +337,18 @@ class R2dbcOffsetStoreSpec
 
     "serialize multiple concurrent saves in arrival order without failing" in {
       val t0 = Instant.now()
-      val (offsetStore, dao) = createOffsetStore()
+      val executorFactory = new StubR2dbcExecutorFactory(testKit)
+      val (offsetStore, dao) = createOffsetStore(executorFactory = executorFactory)
 
       Seq("p1", "p2", "p3").foreach(pid => dao.initializeProbes(Some(pid)))
 
       val save1 = offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1L))
-      val save2 =
-        offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0.plusMillis(10), Map("p2" -> 1L)), "p2", 1L))
-      val save3 =
-        offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0.plusMillis(20), Map("p3" -> 1L)), "p3", 1L))
+      val save2 = offsetStore.saveOffsetInTx(
+        executorFactory.newStubConnection(),
+        OffsetPidSeqNr(TimestampOffset(t0.plusMillis(10), Map("p2" -> 1L)), "p2", 1L))
+      val save3 = offsetStore.saveOffsetsInTx(
+        executorFactory.newStubConnection(),
+        Vector(OffsetPidSeqNr(TimestampOffset(t0.plusMillis(20), Map("p3" -> 1L)), "p3", 1L)))
 
       // Only save1 is active; save2 and save3 wait in arrival order
       val load1 = dao.probesByPid.get("p1").expectMessageType[LoadTimestampOffsetInTx]
@@ -465,10 +477,8 @@ class R2dbcOffsetStoreSpec
       dao.probesByPid.get("p1").expectMessageType[LoadTimestampOffset].promise.success(Some(p1Record))
       dao.probesByPid.get("p2").expectMessageType[LoadTimestampOffset].promise.success(Some(p2Record))
 
-      Future
-        .sequence(Seq("p1", "p2").map { pid => Future { dao.probesByPid.get(pid).expectNoMessage(30.millis) } })
-        .futureValue
-        .size shouldBe 2
+      dao.probesByPid.get("p1").expectNoMessage(30.millis)
+      dao.probesByPid.get("p2").expectNoMessage(30.millis)
 
       p1Load
         .zip(p2Load)
@@ -489,18 +499,20 @@ class R2dbcOffsetStoreSpec
       val p2Cmd = dao.probesByPid.get("p2").expectMessageType[LoadTimestampOffset]
       val p3Cmd = dao.probesByPid.get("p3").expectMessageType[LoadTimestampOffset]
 
-      // Now start saving a brand new pid p1
-      val saveFuture = offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1L))
+      // Now start saving p1 -> 2 (existing record p1 -> 1 in DB will exercise rawLoad's state merge)
+      val saveFuture = offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0, Map("p1" -> 2L)), "p1", 2L))
       val p1LoadInTx = dao.probesByPid.get("p1").expectMessageType[LoadTimestampOffsetInTx]
 
       // Complete p2 load while rawLoad(conn, Set("p1")) is in flight -> mutates state
       p2Cmd.promise.success(Some(Record(dao.sliceFor("p2"), "p2", 10L, t0.minusSeconds(10))))
       p2Load.futureValue.byPid("p2").seqNr shouldBe 10L
 
-      // Complete rawLoad with None -> must NOT re-query p1 in DB
-      p1LoadInTx.promise.success(None)
+      // Complete rawLoad with Some(p1->1) -> must merge with p2 in memory without re-querying p1
+      p1LoadInTx.promise.success(Some(Record(dao.sliceFor("p1"), "p1", 1L, t0.minusSeconds(20))))
       val p1Insert = dao.probesByPid.get("p1").expectMessageType[InsertTimestampOffset]
-      p1Insert.seqNr shouldBe 1L
+      p1Insert.seqNr shouldBe 2L
+      offsetStore.getState().byPid("p1").seqNr shouldBe 1L
+      offsetStore.getState().byPid("p2").seqNr shouldBe 10L
 
       // Complete p3 load while insertTimestampOffsetInTx is in flight -> mutates state again
       p3Cmd.promise.success(Some(Record(dao.sliceFor("p3"), "p3", 20L, t0.minusSeconds(5))))
@@ -512,10 +524,33 @@ class R2dbcOffsetStoreSpec
 
       dao.probesByPid.get("p1").expectNoMessage(30.millis)
       val finalState = offsetStore.getState()
-      finalState.byPid("p1").seqNr shouldBe 1L
+      finalState.byPid("p1").seqNr shouldBe 2L
       finalState.byPid("p2").seqNr shouldBe 10L
       finalState.byPid("p3").seqNr shouldBe 20L
       finalState.saveCounter shouldBe 1L
+    }
+
+    "carry saveCounter monotonically across startup readOffset" in {
+      val t0 = Instant.now()
+      val singleSliceProvider = new BySlicesSourceProvider {
+        override def minSlice: Int = 0
+        override def maxSlice: Int = 0
+      }
+      val (offsetStore, dao) =
+        createOffsetStore(settings = baseSettings.withOffsetTable(""), sourceProvider = Some(singleSliceProvider))
+      try {
+        dao.initializeProbes(Some("p1"))
+        val saveFuture = offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1L))
+        dao.probesByPid.get("p1").expectMessageType[LoadTimestampOffsetInTx].promise.success(None)
+        dao.probesByPid.get("p1").expectMessageType[InsertTimestampOffset].promise.success(1L)
+        saveFuture.futureValue shouldBe Done
+        offsetStore.getState().saveCounter shouldBe 1L
+
+        offsetStore.readOffset[TimestampOffset](startup = true).futureValue shouldBe None
+        offsetStore.getState().saveCounter shouldBe 3L
+      } finally {
+        offsetStore.stop()
+      }
     }
 
     "merge concurrent load completing mid-saveOffsetsInTx without failing" in {

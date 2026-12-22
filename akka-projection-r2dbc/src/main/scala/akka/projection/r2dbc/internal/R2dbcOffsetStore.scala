@@ -238,7 +238,6 @@ private[projection] object R2dbcOffsetStore {
   final class AttemptToUseStoppedOffsetStore(message: String) extends RuntimeException(message)
 
   private final case class SavedTimestampOffsets(
-      oldState: State,
       filteredRecords: immutable.IndexedSeq[Record],
       slices: Set[Int],
       latestTimestamp: Option[Instant])
@@ -593,7 +592,7 @@ private[projection] class R2dbcOffsetStore(
         // no sequence number found, no update, but we can try to move forward
         val latestState = state.get()
         val delta = latestState.saveCounter - oldState.saveCounter
-        if ((latestState eq oldState) || delta == 0L || delta == 1L) {
+        if (delta == 0L || delta == 1L) {
           // 0 or 1 saves in the meantime without self-eviction:
           // if the single save was for this pid, the latest record is in latestState
           Future.successful(latestState)
@@ -647,17 +646,8 @@ private[projection] class R2dbcOffsetStore(
             logger.trace("{} loaded pid [{}], seqNr [{}]", logPrefix, record.pid, record.seqNr)
           }
         }
-        if (records.isEmpty) {
-          state.get()
-        } else {
-          @tailrec
-          def casMerge(base: State): State = {
-            val newState = base.add(records, settings.acceptSequenceNumberResetAfter)
-            if (state.compareAndSet(base, newState)) newState
-            else casMerge(state.get())
-          }
-          casMerge(oldState)
-        }
+        if (records.isEmpty) state.get()
+        else state.updateAndGet(_.add(records, settings.acceptSequenceNumberResetAfter))
       }(ExecutionContext.parasitic)
     }
   }
@@ -821,7 +811,7 @@ private[projection] class R2dbcOffsetStore(
 
       if (filteredRecords.isEmpty) {
         logger.trace("{} save offsets, all duplicates", logPrefix)
-        Future.successful(SavedTimestampOffsets(oldState, Vector.empty, Set.empty, latestTimestamp))
+        Future.successful(SavedTimestampOffsets(Vector.empty, Set.empty, latestTimestamp))
       } else {
         val offsetInserts = dao.insertTimestampOffsetInTx(conn, filteredRecords)
 
@@ -844,7 +834,7 @@ private[projection] class R2dbcOffsetStore(
               "{} save offsets [{}]",
               logPrefix,
               filteredRecords.iterator.map(r => s"${r.pid} -> ${r.seqNr}").mkString(", "))
-          SavedTimestampOffsets(oldState, filteredRecords, slices, latestTimestamp)
+          SavedTimestampOffsets(filteredRecords, slices, latestTimestamp)
         }(ExecutionContext.parasitic)
       }
     }
@@ -877,14 +867,7 @@ private[projection] class R2dbcOffsetStore(
         evicted.copy(saveCounter = old.saveCounter + counterIncrement)
       }
 
-      @tailrec
-      def casUpdate(old: State): State = {
-        val evictedNewState = addRecordsAndEvict(old)
-        if (state.compareAndSet(old, evictedNewState)) evictedNewState
-        else casUpdate(state.get())
-      }
-
-      val evictedNewState = casUpdate(saved.oldState)
+      val evictedNewState = state.updateAndGet(addRecordsAndEvict)
       saved.slices.foreach(s => triggerDeletionPerSlice.put(s, TRUE))
       cleanupInflight(evictedNewState)
     }
