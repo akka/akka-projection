@@ -99,20 +99,19 @@ private[akka] object ReplicationImpl {
       settings.entityTypeKey.name,
       settings.streamId,
       Transformation.identity,
-      settings.eventProducerSettings.withAkkaSerializationOnly(),
-      settings.producerFilter)
-      .withReplicatedEventMetadataTransformation(
-        env =>
-          if (env.metadata[ReplicatedEventMetadata].isDefined) None
-          else {
-            // migrated from non-replicated, fill in metadata
-            Some(
-              ReplicatedEventMetadata(
-                originReplica = settings.selfReplicaId,
-                originSequenceNr = env.sequenceNr,
-                version = VersionVector(settings.selfReplicaId.id, env.sequenceNr),
-                concurrent = false))
-          })
+      settings.eventProducerSettings.withAkkaSerializationOnly())
+      .withProducerFilter(settings.producerFilter)
+      .withReplicatedEventMetadataTransformation(env =>
+        if (env.metadata[ReplicatedEventMetadata].isDefined) None
+        else {
+          // migrated from non-replicated, fill in metadata
+          Some(
+            ReplicatedEventMetadata(
+              originReplica = settings.selfReplicaId,
+              originSequenceNr = env.sequenceNr,
+              version = VersionVector(settings.selfReplicaId.id, env.sequenceNr),
+              concurrent = false))
+        })
     val eps = epsBase.withReplicatedEventOriginFilter(
       new EventOriginFilter(settings.selfReplicaId, settings.eventOriginFilterEnabled))
 

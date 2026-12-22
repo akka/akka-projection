@@ -6,6 +6,9 @@ package akka.projection.grpc.producer.javadsl
 
 import java.util.Optional
 import java.util.function.{ Function => JFunction }
+import java.util.function.Predicate
+import akka.grpc.internal.JavaMetadataImpl
+import akka.grpc.scaladsl.MetadataBuilder
 import akka.annotation.InternalApi
 import akka.persistence.query.typed.EventEnvelope
 import akka.projection.grpc.internal.TopicMatcher
@@ -15,6 +18,9 @@ import akka.projection.grpc.replication.internal.EventOriginFilter
 import scala.jdk.OptionConverters._
 
 object EventProducerSource {
+
+  private def producerEventFilterFor(producerFilter: Predicate[EventEnvelope[Any]]): Predicate[ProducerEvent[Any]] =
+    producerEvent => producerFilter.test(producerEvent.event)
 
   /**
    * INTERNAL API
@@ -27,9 +33,12 @@ object EventProducerSource {
       source.streamId,
       source.transformation.toJava,
       source.settings,
-      source.producerFilter.apply,
       source.transformSnapshot.map[JFunction[Any, Any]](_.apply).toJava,
-      source.replicatedEventOriginFilter)
+      source.replicatedEventOriginFilter,
+      (producerEvent: ProducerEvent[Any]) =>
+        source.producerEventFilter(
+          akka.projection.grpc.producer.scaladsl
+            .ProducerEvent(producerEvent.event, producerEvent.consumerMetadata.asScala)))
 }
 
 /**
@@ -38,15 +47,43 @@ object EventProducerSource {
  * @param transformation Transformations for turning the internal events to public message types
  * @param settings The event producer settings used (can be shared for multiple sources)
  */
-final class EventProducerSource(
+final class EventProducerSource private (
     val entityType: String,
     val streamId: String,
     val transformation: Transformation,
     val settings: EventProducerSettings,
-    val producerFilter: java.util.function.Predicate[EventEnvelope[Any]],
     val transformSnapshot: Optional[JFunction[Any, Any]],
     @InternalApi
-    private[akka] val replicatedEventOriginFilter: Option[EventOriginFilter]) {
+    private[akka] val replicatedEventOriginFilter: Option[EventOriginFilter],
+    val producerEventFilter: Predicate[ProducerEvent[Any]]) {
+
+  @deprecated(
+    "Use the constructor without producerFilter and then withProducerEventFilter or withProducerFilter",
+    "1.7.3")
+  def this(
+      entityType: String,
+      streamId: String,
+      transformation: Transformation,
+      settings: EventProducerSettings,
+      producerFilter: Predicate[EventEnvelope[Any]],
+      transformSnapshot: Optional[JFunction[Any, Any]],
+      replicatedEventOriginFilter: Option[EventOriginFilter]) =
+    this(
+      entityType,
+      streamId,
+      transformation,
+      settings,
+      transformSnapshot,
+      replicatedEventOriginFilter,
+      EventProducerSource.producerEventFilterFor(producerFilter))
+
+  /**
+   * The `producerEventFilter` adapted to filter on the envelope only. The consumer metadata passed to the
+   * `producerEventFilter` is empty.
+   */
+  @deprecated("Use producerEventFilter instead", "1.7.3")
+  def producerFilter: Predicate[EventEnvelope[Any]] =
+    envelope => producerEventFilter.test(ProducerEvent.create(envelope, new JavaMetadataImpl(MetadataBuilder.empty)))
 
   // FIXME replace constructor overloads with "create" factories instead?
   def this(
@@ -55,32 +92,43 @@ final class EventProducerSource(
       transformation: Transformation,
       settings: EventProducerSettings,
       transformSnapshot: Optional[JFunction[Any, Any]]) =
-    this(entityType, streamId, transformation, settings, producerFilter = _ => true, transformSnapshot, None)
+    this(entityType, streamId, transformation, settings, transformSnapshot, None, _ => true)
 
   def this(entityType: String, streamId: String, transformation: Transformation, settings: EventProducerSettings) =
-    this(
-      entityType,
-      streamId,
-      transformation,
-      settings,
-      producerFilter = _ => true,
-      Optional.empty[JFunction[Any, Any]](),
-      None)
+    this(entityType, streamId, transformation, settings, Optional.empty[JFunction[Any, Any]](), None, _ => true)
 
+  @deprecated(
+    "Use the constructor without producerFilter and then withProducerEventFilter or withProducerFilter",
+    "1.7.3")
   def this(
       entityType: String,
       streamId: String,
       transformation: Transformation,
       settings: EventProducerSettings,
-      producerFilter: java.util.function.Predicate[EventEnvelope[Any]]) =
-    this(entityType, streamId, transformation, settings, producerFilter, Optional.empty(), None)
+      producerFilter: Predicate[EventEnvelope[Any]]) =
+    this(
+      entityType,
+      streamId,
+      transformation,
+      settings,
+      Optional.empty[JFunction[Any, Any]](),
+      None,
+      EventProducerSource.producerEventFilterFor(producerFilter))
 
   /**
    * Filter events matching the predicate, for example based on tags.
    */
-  def withProducerFilter[Event](
-      producerFilter: java.util.function.Predicate[EventEnvelope[Event]]): EventProducerSource =
-    copy(producerFilter = producerFilter.asInstanceOf[java.util.function.Predicate[EventEnvelope[Any]]])
+  def withProducerFilter[Event](producerFilter: Predicate[EventEnvelope[Event]]): EventProducerSource = {
+    copy(producerEventFilter =
+      EventProducerSource.producerEventFilterFor(producerFilter.asInstanceOf[Predicate[EventEnvelope[Any]]]))
+  }
+
+  /**
+   * Filter events matching the predicate, for example based on tags or on the gRPC metadata of the consumer,
+   * which can be used for authorization.
+   */
+  def withProducerEventFilter[Event](producerEventFilter: Predicate[ProducerEvent[Event]]): EventProducerSource =
+    copy(producerEventFilter = producerEventFilter.asInstanceOf[Predicate[ProducerEvent[Any]]])
 
   /**
    * Filter events matching the topic expression according to MQTT specification, including wildcards.
@@ -117,22 +165,26 @@ final class EventProducerSource(
       streamId: String = streamId,
       transformation: Transformation = transformation,
       settings: EventProducerSettings = settings,
-      producerFilter: java.util.function.Predicate[EventEnvelope[Any]] = producerFilter,
       transformSnapshot: Optional[JFunction[Any, Any]] = transformSnapshot,
-      replicatedEventOriginFilter: Option[EventOriginFilter] = replicatedEventOriginFilter): EventProducerSource =
+      replicatedEventOriginFilter: Option[EventOriginFilter] = replicatedEventOriginFilter,
+      producerEventFilter: Predicate[ProducerEvent[Any]] = producerEventFilter): EventProducerSource =
     new EventProducerSource(
       entityType,
       streamId,
       transformation,
       settings,
-      producerFilter,
       transformSnapshot,
-      replicatedEventOriginFilter)
+      replicatedEventOriginFilter,
+      producerEventFilter)
 
   def asScala: akka.projection.grpc.producer.scaladsl.EventProducer.EventProducerSource = {
     val scalaEventProducer =
       akka.projection.grpc.producer.scaladsl.EventProducer
-        .EventProducerSource(entityType, streamId, transformation.delegate, settings, producerFilter.test)
+        .EventProducerSource(entityType, streamId, transformation.delegate, settings)
+        .withProducerEventFilter[Any] { producerEvent =>
+          producerEventFilter.test(
+            ProducerEvent.create(producerEvent.event, new JavaMetadataImpl(producerEvent.consumerMetadata)))
+        }
     val s1 =
       if (transformSnapshot.isPresent) scalaEventProducer.withStartingFromSnapshots(transformSnapshot.get.apply(_))
       else scalaEventProducer

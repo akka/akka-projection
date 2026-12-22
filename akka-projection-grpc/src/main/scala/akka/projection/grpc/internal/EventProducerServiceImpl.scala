@@ -31,6 +31,7 @@ import akka.projection.grpc.internal.proto.StreamIn
 import akka.projection.grpc.internal.proto.StreamOut
 import akka.projection.grpc.producer.scaladsl.EventProducer
 import akka.projection.grpc.producer.scaladsl.EventProducerInterceptor
+import akka.projection.grpc.producer.scaladsl.ProducerEvent
 import akka.stream.scaladsl.BidiFlow
 import akka.stream.scaladsl.Flow
 import akka.stream.scaladsl.Sink
@@ -237,7 +238,7 @@ import akka.projection.internal.CorrelationId
               init.sliceMin to init.sliceMax,
               init.filter,
               currentEventsByPersistenceId,
-              producerFilter = producerSource.producerFilter,
+              producerFilter = envelope => producerSource.producerEventFilter(ProducerEvent(envelope, metadata)),
               eventOriginFilter,
               topicTagPrefix = producerSource.settings.topicTagPrefix,
               replayParallelism = producerSource.settings.replayParallelism,

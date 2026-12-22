@@ -11,6 +11,7 @@ import akka.Done
 import akka.actor.typed.ActorSystem
 import akka.annotation.InternalApi
 import akka.grpc.scaladsl.Metadata
+import akka.grpc.scaladsl.MetadataBuilder
 import akka.http.scaladsl.model.HttpRequest
 import akka.http.scaladsl.model.HttpResponse
 import akka.persistence.query.PersistenceQuery
@@ -52,21 +53,26 @@ object EventProducer {
         replicatedEventOriginFilter = None,
         replicatedEventMetadataTransformation = IdentityReplicatedEventMetadataTransformation)
 
+    @deprecated("Use the apply without producerFilter and then withProducerEventFilter or withProducerFilter", "1.7.3")
     def apply[Event](
         entityType: String,
         streamId: String,
         transformation: Transformation,
         settings: EventProducerSettings,
-        producerFilter: EventEnvelope[Event] => Boolean): EventProducerSource =
+        producerFilter: EventEnvelope[Event] => Boolean): EventProducerSource = {
       new EventProducerSource(
         entityType,
         streamId,
         transformation,
         settings,
-        producerFilter.asInstanceOf[EventEnvelope[Any] => Boolean],
+        producerEventFilterFor(producerFilter.asInstanceOf[EventEnvelope[Any] => Boolean]),
         transformSnapshot = None,
         replicatedEventOriginFilter = None,
         replicatedEventMetadataTransformation = IdentityReplicatedEventMetadataTransformation)
+    }
+
+    private def producerEventFilterFor(producerFilter: EventEnvelope[Any] => Boolean): ProducerEvent[Any] => Boolean =
+      producerEvent => producerFilter(producerEvent.event)
 
   }
 
@@ -81,7 +87,7 @@ object EventProducer {
       val streamId: String,
       val transformation: Transformation,
       val settings: EventProducerSettings,
-      val producerFilter: EventEnvelope[Any] => Boolean,
+      val producerEventFilter: ProducerEvent[Any] => Boolean,
       val transformSnapshot: Option[Any => Any],
       /** INTERNAL API */
       @InternalApi private[akka] val replicatedEventOriginFilter: Option[EventOriginFilter],
@@ -92,10 +98,26 @@ object EventProducer {
     require(streamId.nonEmpty, "Stream id must not be empty")
 
     /**
+     * The `producerEventFilter` adapted to filter on the envelope only. The consumer metadata passed to the
+     * `producerEventFilter` is empty.
+     */
+    def producerFilter: EventEnvelope[Any] => Boolean =
+      envelope => producerEventFilter(ProducerEvent(envelope, MetadataBuilder.empty))
+
+    /**
      * Filter events matching the predicate, for example based on tags.
      */
-    def withProducerFilter[Event](producerFilter: EventEnvelope[Event] => Boolean): EventProducerSource =
-      copy(producerFilter = producerFilter.asInstanceOf[EventEnvelope[Any] => Boolean])
+    def withProducerFilter[Event](producerFilter: EventEnvelope[Event] => Boolean): EventProducerSource = {
+      copy(producerEventFilter =
+        EventProducerSource.producerEventFilterFor(producerFilter.asInstanceOf[EventEnvelope[Any] => Boolean]))
+    }
+
+    /**
+     * Filter events matching the predicate, for example based on tags or on the gRPC metadata of the consumer,
+     * which can be used for authorization.
+     */
+    def withProducerEventFilter[Event](producerEventFilter: ProducerEvent[Event] => Boolean): EventProducerSource =
+      copy(producerEventFilter = producerEventFilter.asInstanceOf[ProducerEvent[Any] => Boolean])
 
     /**
      * Filter events matching the topic expression according to MQTT specification, including wildcards.
@@ -143,7 +165,7 @@ object EventProducer {
         streamId: String = streamId,
         transformation: Transformation = transformation,
         settings: EventProducerSettings = settings,
-        producerFilter: EventEnvelope[Any] => Boolean = producerFilter,
+        producerEventFilter: ProducerEvent[Any] => Boolean = producerEventFilter,
         transformSnapshot: Option[Any => Any] = transformSnapshot,
         replicatedEventOriginFilter: Option[EventOriginFilter] = replicatedEventOriginFilter,
         replicatedEventMetadataTransformation: EventEnvelope[Any] => Option[ReplicatedEventMetadata] =
@@ -153,7 +175,7 @@ object EventProducer {
         streamId,
         transformation,
         settings,
-        producerFilter,
+        producerEventFilter,
         transformSnapshot,
         replicatedEventOriginFilter,
         replicatedEventMetadataTransformation)
