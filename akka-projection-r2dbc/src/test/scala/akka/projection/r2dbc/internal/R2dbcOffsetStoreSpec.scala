@@ -48,13 +48,9 @@ object R2dbcOffsetStoreSpec {
   sealed trait ByPidCommand
 
   final case class LoadTimestampOffset(promise: Promise[Option[Record]]) extends ByPidCommand
-  final case class LoadTimestampOffsetInTx(promise: Promise[Option[Record]]) extends ByPidCommand
-  final case class InsertTimestampOffset(seqNr: Long, timestamp: Instant, promise: Promise[Long]) extends ByPidCommand
 
   class ProbeStubOffsetStoreDao(testKit: ActorTestKit) extends OffsetStoreDao {
     import testKit.system
-
-    implicit val ec: ExecutionContext = system.executionContext
 
     val probesByPid = new ConcurrentHashMap[String, TestProbe[ByPidCommand]]()
 
@@ -71,29 +67,13 @@ object R2dbcOffsetStoreSpec {
       reified.promise.future
     }
 
-    override def readTimestampOffsetInTx(connection: Connection, slice: Int, pid: String): Future[Option[Record]] = {
-      val reified = LoadTimestampOffsetInTx(Promise())
-      initializeProbes(Some(pid))
-      probesByPid.get(pid).ref ! reified
-      reified.promise.future
-    }
+    override def readTimestampOffsetInTx(connection: Connection, slice: Int, pid: String): Future[Option[Record]] = ???
 
     override def readPrimitiveOffset(): Future[immutable.IndexedSeq[OffsetSerialization.SingleOffset]] = ???
 
     override def insertTimestampOffsetInTx(
         connection: Connection,
-        records: immutable.IndexedSeq[Record]): Future[Long] = {
-      records.iterator.foreach { r =>
-        initializeProbes(Some(r.pid))
-      }
-
-      Future
-        .reduceLeft(records.map { r =>
-          val reified = InsertTimestampOffset(r.seqNr, r.timestamp, Promise())
-          probesByPid.get(r.pid).ref ! reified
-          reified.promise.future
-        })(_ + _)
-    }
+        records: immutable.IndexedSeq[Record]): Future[Long] = ???
 
     override def updatePrimitiveOffsetInTx(
         connection: Connection,
@@ -187,6 +167,33 @@ class R2dbcOffsetStoreSpec
         .promise
         .success(Some(Record(env1.slice, env1.persistenceId, env1.sequenceNr, Instant.ofEpochMilli(env1.timestamp))))
       validation3.futureValue shouldBe Validation.Accepted
+    }
+
+    "not load when validating in-flight seqNr 1 if sequence number reset is disabled" in {
+      val t0 = Instant.now()
+      val settingsNoReset = R2dbcProjectionSettings(config.getConfig("akka.projection.r2dbc"))
+      val (offsetStore, dao) = createOffsetStore(settings = settingsNoReset)
+
+      val env0 =
+        EventEnvelope(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1, "e1", t0.toEpochMilli, "", dao.sliceFor("p1"))
+      val env1 = EventEnvelope(
+        TimestampOffset(t0.plusMillis(100), Map("p1" -> 1L)),
+        "p1",
+        1,
+        "e1-dup",
+        t0.plusMillis(100).toEpochMilli,
+        "",
+        dao.sliceFor("p1"))
+      dao.initializeProbes(Some("p1"))
+
+      val validation1 = offsetStore.validate(env0)
+      dao.probesByPid.get("p1").expectMessageType[LoadTimestampOffset].promise.success(None)
+      validation1.futureValue shouldBe Validation.Accepted
+      offsetStore.addInflight(env0)
+
+      val validation2 = offsetStore.validate(env1)
+      validation2.futureValue shouldBe Validation.Duplicate // no load attempted when reset is disabled
+      dao.probesByPid.get("p1").expectNoMessage(30.millis)
     }
 
     "load only once in validateAll for multiple envelopes of the same uncached pid" in {
