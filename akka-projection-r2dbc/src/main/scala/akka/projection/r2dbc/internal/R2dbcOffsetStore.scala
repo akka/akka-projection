@@ -17,6 +17,7 @@ import scala.collection.immutable
 import scala.collection.immutable.TreeSet
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
+import scala.concurrent.Promise
 import akka.Done
 import akka.NotUsed
 import akka.actor.Cancellable
@@ -81,7 +82,10 @@ private[projection] object R2dbcOffsetStore {
   final case class RecordWithProjectionKey(record: Record, projectionKey: String)
 
   object State {
-    val empty: State = State(Map.empty[Pid, Record], Map.empty[Int, TreeSet[Record]])
+    val empty: State = State(Map.empty[Pid, Record], Map.empty[Int, TreeSet[Record]], 0L)
+
+    def apply(byPid: Map[Pid, Record], bySliceSorted: Map[Int, TreeSet[Record]]): State =
+      State(byPid, bySliceSorted, 0L)
 
     def apply(records: immutable.IndexedSeq[Record], acceptResetAfter: Option[JDuration] = None): State = {
       if (records.isEmpty) empty
@@ -89,7 +93,7 @@ private[projection] object R2dbcOffsetStore {
     }
   }
 
-  final case class State(byPid: Map[Pid, Record], bySliceSorted: Map[Int, TreeSet[Record]]) {
+  final case class State(byPid: Map[Pid, Record], bySliceSorted: Map[Int, TreeSet[Record]], saveCounter: Long) {
 
     def size: Int = byPid.size
 
@@ -233,6 +237,11 @@ private[projection] object R2dbcOffsetStore {
 
   final class AttemptToUseStoppedOffsetStore(message: String) extends RuntimeException(message)
 
+  private final case class SavedTimestampOffsets(
+      filteredRecords: immutable.IndexedSeq[Record],
+      slices: Set[Int],
+      latestTimestamp: Option[Instant])
+
   private def createDao(
       projectionId: ProjectionId,
       uuid: String,
@@ -315,15 +324,18 @@ private[projection] class R2dbcOffsetStore(
 
   private[projection] implicit val executionContext: ExecutionContext = system.executionContext
 
-  // The OffsetStore instance is used by a single projectionId and there shouldn't be any concurrent
-  // calls to methods that access the `state`. To detect any violations of that concurrency assumption
-  // we use AtomicReference and fail if the CAS fails.
+  // The OffsetStore instance is used by a single projectionId and there should not be many concurrent
+  // calls to methods that access the `state`, but for example validate (load) may be concurrent
+  // with save. Therefore, this state can be updated concurrently with CAS retries.
   private val state = new AtomicReference(State.empty)
 
   // Transient state of inflight pid -> seqNr (before they have been stored and included in `state`), which is
   // needed for at-least-once or other projections where the offset is saved afterwards. Not needed for exactly-once.
   // This can be updated concurrently with CAS retries.
   private val inflight = new AtomicReference(Map.empty[Pid, SeqNr])
+
+  // Serializes offset saves in arrival order so rawLoad and post-save state updates never race with another save.
+  private val pendingStore = new AtomicReference[Future[Done]](FutureDone)
 
   // To avoid delete requests when no new offsets have been stored since previous delete
   private val triggerDeletionPerSlice = new ConcurrentHashMap[Int, java.lang.Boolean]
@@ -516,7 +528,10 @@ private[projection] class R2dbcOffsetStore(
         startOffset)
 
       if (startup) {
-        if (!state.compareAndSet(oldState, newState))
+        val stateToStore =
+          if (oldState eq State.empty) newState
+          else newState.copy(saveCounter = oldState.saveCounter + 2)
+        if (!state.compareAndSet(oldState, stateToStore))
           throw new IllegalStateException(
             s"$logPrefix Unexpected concurrent modification of state from readOffset. " +
             s"${dumpState(oldState, getInflight())}")
@@ -566,21 +581,52 @@ private[projection] class R2dbcOffsetStore(
       Future.successful(oldState)
     else {
       val slice = persistenceExt.sliceForPersistenceId(pid)
-      dao.readTimestampOffset(slice, pid).flatMap {
-        case Some(record) =>
-          logger.trace("{} loaded pid [{}], seqNr [{}]", logPrefix, pid, record.seqNr)
-          val newState = oldState.add(Vector(record), settings.acceptSequenceNumberResetAfter)
-          if (state.compareAndSet(oldState, newState))
-            Future.successful(newState)
-          else
-            load(pid) // CAS retry, concurrent update
-        case None => Future.successful(oldState)
-      }
+      loadFromDao(slice, pid, oldState)
     }
   }
 
-  // reads with the given connection, to not use another connection from the pool while saving
-  private def load(conn: Connection, pids: Set[Pid]): Future[State] = {
+  private def loadFromDao(slice: Int, pid: Pid, oldState: State): Future[State] = {
+    checkStopped()
+    dao.readTimestampOffset(slice, pid).flatMap {
+      case None =>
+        // no sequence number found, no update, but we can try to move forward
+        val latestState = state.get()
+        val delta = latestState.saveCounter - oldState.saveCounter
+        if (delta == 0L || delta == 1L) {
+          // 0 or 1 saves in the meantime without self-eviction:
+          // if the single save was for this pid, the latest record is in latestState
+          Future.successful(latestState)
+        } else {
+          // multiple saves or self-eviction could have saved and evicted this pid, retry from the top
+          load(pid)
+        }
+
+      case Some(record) =>
+        logger.trace("{} loaded pid [{}], seqNr [{}]", logPrefix, pid, record.seqNr)
+
+        @tailrec
+        def casAdd(base: State): Future[State] = {
+          val delta = base.saveCounter - oldState.saveCounter
+          if (delta == 0L || delta == 1L) {
+            if (base.contains(pid)) Future.successful(base)
+            else {
+              val newerState = base.add(Vector(record), settings.acceptSequenceNumberResetAfter)
+              if (state.compareAndSet(base, newerState)) Future.successful(newerState)
+              else casAdd(state.get())
+            }
+          } else {
+            // multiple saves or self-eviction could have updated and evicted this pid, retry from the top
+            load(pid)
+          }
+        }
+
+        casAdd(oldState)
+    }
+  }
+
+  // reads with the given connection, to not use another connection from the pool while saving.
+  // Callable only from within a serialized save (so no concurrent saves can intervene).
+  private def rawLoad(conn: Connection, pids: Set[Pid]): Future[State] = {
     checkStopped()
     val oldState = state.get()
     val pidsToLoad = pids.filterNot(oldState.contains)
@@ -594,19 +640,55 @@ private[projection] class R2dbcOffsetStore(
           dao.readTimestampOffsetInTx(conn, slice, pid).map(records ++ _)
         }
       }
-      loadedRecords.flatMap { records =>
+      loadedRecords.map { records =>
         if (logger.isTraceEnabled) {
           records.foreach { record =>
             logger.trace("{} loaded pid [{}], seqNr [{}]", logPrefix, record.pid, record.seqNr)
           }
         }
-        val newState = oldState.add(records, settings.acceptSequenceNumberResetAfter)
-        if (state.compareAndSet(oldState, newState))
-          Future.successful(newState)
-        else
-          load(conn, pids) // CAS retry, concurrent update
+        if (records.isEmpty) state.get()
+        else state.updateAndGet(_.add(records, settings.acceptSequenceNumberResetAfter))
+      }(ExecutionContext.parasitic)
+    }
+  }
+
+  private def withSerializedSave(op: => Future[Done]): Future[Done] = {
+    val promise = Promise[Done]()
+    val previousStore = pendingStore.getAndSet(promise.future)
+
+    val ret = previousStore.flatMap { _ =>
+      checkStopped()
+      op
+    }(ExecutionContext.parasitic)
+
+    ret.onComplete { _ =>
+      // allow the next queued save to proceed
+      promise.success(Done)
+    }(ExecutionContext.parasitic)
+
+    ret
+  }
+
+  private def toTimestampRecords(
+      offsets: immutable.IndexedSeq[OffsetPidSeqNr]): Either[IllegalArgumentException, immutable.IndexedSeq[Record]] = {
+    val builder = Vector.newBuilder[Record]
+    val iter = offsets.iterator
+    while (iter.hasNext) {
+      iter.next() match {
+        case OffsetPidSeqNr(t: TimestampOffset, Some((pid, seqNr))) =>
+          val slice = persistenceExt.sliceForPersistenceId(pid)
+          builder += Record(slice, pid, seqNr, t.timestamp)
+        case OffsetPidSeqNr(_: TimestampOffset, None) =>
+          return Left(
+            new IllegalArgumentException(
+              s"$logPrefix Required EventEnvelope or DurableStateChange for TimestampOffset."))
+        case _ =>
+          return Left(
+            new IllegalArgumentException(
+              s"$logPrefix Mix of TimestampOffset and other offset type in same transaction is not supported"))
       }
     }
+    Right(builder.result())
   }
 
   /**
@@ -614,11 +696,21 @@ private[projection] class R2dbcOffsetStore(
    */
   def saveOffset(offset: OffsetPidSeqNr): Future[Done] = {
     checkStopped()
-    r2dbcExecutor
-      .withConnection("save offset") { conn =>
-        saveOffsetInTx(conn, offset)
-      }
-      .map(_ => Done)(ExecutionContext.parasitic)
+    offset match {
+      case OffsetPidSeqNr(t: TimestampOffset, Some((pid, seqNr))) =>
+        val slice = persistenceExt.sliceForPersistenceId(pid)
+        val record = Record(slice, pid, seqNr, t.timestamp)
+        saveTimestampOffsetsInOwnTx("save offset", Vector(record))
+      case OffsetPidSeqNr(_: TimestampOffset, None) =>
+        Future.failed(
+          new IllegalArgumentException(s"$logPrefix Required EventEnvelope or DurableStateChange for TimestampOffset."))
+      case _ =>
+        r2dbcExecutor
+          .withConnection("save offset") { conn =>
+            savePrimitiveOffsetInTx(conn, offset.offset)
+          }
+          .map(_ => Done)(ExecutionContext.parasitic)
+    }
   }
 
   /**
@@ -630,7 +722,9 @@ private[projection] class R2dbcOffsetStore(
       case OffsetPidSeqNr(t: TimestampOffset, Some((pid, seqNr))) =>
         val slice = persistenceExt.sliceForPersistenceId(pid)
         val record = Record(slice, pid, seqNr, t.timestamp)
-        saveTimestampOffsetInTx(conn, Vector(record), canBeConcurrent = true)
+        withSerializedSave {
+          saveTimestampOffsetsInTx(conn, Vector(record))
+        }
       case OffsetPidSeqNr(_: TimestampOffset, None) =>
         throw new IllegalArgumentException(
           s"$logPrefix Required EventEnvelope or DurableStateChange for TimestampOffset.")
@@ -641,47 +735,58 @@ private[projection] class R2dbcOffsetStore(
 
   def saveOffsets(offsets: immutable.IndexedSeq[OffsetPidSeqNr]): Future[Done] = {
     checkStopped()
-    r2dbcExecutor
-      .withConnection("save offsets") { conn =>
-        saveOffsetsInTx(conn, offsets, canBeConcurrent = true)
+    if (offsets.isEmpty)
+      FutureDone
+    else if (offsets.head.offset.isInstanceOf[TimestampOffset]) {
+      toTimestampRecords(offsets) match {
+        case Right(records) => saveTimestampOffsetsInOwnTx("save offsets", records)
+        case Left(err)      => Future.failed(err)
       }
-      .map(_ => Done)(ExecutionContext.parasitic)
+    } else {
+      r2dbcExecutor
+        .withConnection("save offsets") { conn =>
+          savePrimitiveOffsetInTx(conn, offsets.last.offset)
+        }
+        .map(_ => Done)(ExecutionContext.parasitic)
+    }
   }
 
-  def saveOffsetsInTx(conn: Connection, offsets: immutable.IndexedSeq[OffsetPidSeqNr]): Future[Done] =
-    saveOffsetsInTx(conn, offsets, canBeConcurrent = false)
-
-  private def saveOffsetsInTx(
-      conn: Connection,
-      offsets: immutable.IndexedSeq[OffsetPidSeqNr],
-      canBeConcurrent: Boolean): Future[Done] = {
+  def saveOffsetsInTx(conn: Connection, offsets: immutable.IndexedSeq[OffsetPidSeqNr]): Future[Done] = {
     checkStopped()
     if (offsets.isEmpty)
       FutureDone
     else if (offsets.head.offset.isInstanceOf[TimestampOffset]) {
-      val records = offsets.map {
-        case OffsetPidSeqNr(t: TimestampOffset, Some((pid, seqNr))) =>
-          val slice = persistenceExt.sliceForPersistenceId(pid)
-          Record(slice, pid, seqNr, t.timestamp)
-        case OffsetPidSeqNr(_: TimestampOffset, None) =>
-          throw new IllegalArgumentException(
-            s"$logPrefix Required EventEnvelope or DurableStateChange for TimestampOffset.")
-        case _ =>
-          throw new IllegalArgumentException(
-            s"$logPrefix Mix of TimestampOffset and other offset type in same transaction is not supported")
+      toTimestampRecords(offsets) match {
+        case Right(records) =>
+          withSerializedSave {
+            saveTimestampOffsetsInTx(conn, records)
+          }
+        case Left(err) => throw err
       }
-      saveTimestampOffsetInTx(conn, records, canBeConcurrent)
     } else {
       savePrimitiveOffsetInTx(conn, offsets.last.offset)
     }
   }
 
-  private def saveTimestampOffsetInTx(
+  private def saveTimestampOffsetsInOwnTx(logMsg: String, records: immutable.IndexedSeq[Record]): Future[Done] = {
+    withSerializedSave {
+      r2dbcExecutor
+        .withConnection(logMsg) { conn =>
+          insertTimestampOffsetsInTx(conn, records)
+        }
+        .map(applySavedTimestampOffsets)(ExecutionContext.parasitic)
+    }
+  }
+
+  private def saveTimestampOffsetsInTx(conn: Connection, records: immutable.IndexedSeq[Record]): Future[Done] = {
+    insertTimestampOffsetsInTx(conn, records).map(applySavedTimestampOffsets)(ExecutionContext.parasitic)
+  }
+
+  private def insertTimestampOffsetsInTx(
       conn: Connection,
-      records: immutable.IndexedSeq[Record],
-      canBeConcurrent: Boolean): Future[Done] = {
+      records: immutable.IndexedSeq[Record]): Future[SavedTimestampOffsets] = {
     checkStopped()
-    load(conn, records.iterator.map(_.pid).toSet).flatMap { oldState =>
+    rawLoad(conn, records.iterator.map(_.pid).toSet).flatMap { oldState =>
       val filteredRecords = {
         if (records.size <= 1)
           records.filterNot(record => oldState.isDuplicate(record, settings.acceptSequenceNumberResetAfter))
@@ -697,55 +802,22 @@ private[projection] class R2dbcOffsetStore(
             .toVector
         }
       }
-      if (hasForeignOffsets() && records.nonEmpty) {
-        val latestTimestamp =
-          if (records.size == 1) records.head.timestamp
-          else records.maxBy(_.timestamp).timestamp
-        updateLatestSeen(latestTimestamp)
-      }
+      val latestTimestamp =
+        if (hasForeignOffsets() && records.nonEmpty) {
+          Some(
+            if (records.size == 1) records.head.timestamp
+            else records.maxBy(_.timestamp).timestamp)
+        } else None
+
       if (filteredRecords.isEmpty) {
         logger.trace("{} save offsets, all duplicates", logPrefix)
-        FutureDone
+        Future.successful(SavedTimestampOffsets(Vector.empty, Set.empty, latestTimestamp))
       } else {
         val offsetInserts = dao.insertTimestampOffsetInTx(conn, filteredRecords)
 
         val slices =
           if (filteredRecords.size == 1) Set(filteredRecords.head.slice)
           else filteredRecords.iterator.map(_.slice).toSet
-
-        def addRecordsAndEvict(old: State): State = {
-          val newState = old.add(filteredRecords, settings.acceptSequenceNumberResetAfter)
-
-          val currentInflight = getInflight()
-          slices.foldLeft(newState) {
-            case (s, slice) =>
-              s.evict(
-                slice,
-                settings.timeWindow,
-                // Only persistence IDs that aren't inflight are evictable,
-                // if only so that those persistence IDs can be removed from
-                // inflight... in the absence of further records from that
-                // persistence ID, the next store will evict (further records
-                // would make that persistence ID recent enough to not be evicted)
-                record => !currentInflight.contains(record.pid))
-          }
-        }
-
-        def compareAndSwapRetry(): Future[Done] = {
-          load(conn, records.iterator.map(_.pid).toSet).flatMap { old =>
-            val evictedNewState = addRecordsAndEvict(old)
-            if (state.compareAndSet(old, evictedNewState)) {
-              slices.foreach(s => triggerDeletionPerSlice.put(s, TRUE))
-              cleanupInflight(evictedNewState)
-              FutureDone
-            } else {
-              // concurrent update
-              compareAndSwapRetry()
-            }
-          }
-        }
-
-        val evictedNewState = addRecordsAndEvict(oldState)
 
         if (logger.isTraceEnabled)
           offsetInserts.failed.foreach { exc =>
@@ -756,31 +828,50 @@ private[projection] class R2dbcOffsetStore(
               exc.toString)
           }
 
-        offsetInserts.flatMap { _ =>
+        offsetInserts.map { _ =>
           if (logger.isTraceEnabled)
             logger.trace(
               "{} save offsets [{}]",
               logPrefix,
               filteredRecords.iterator.map(r => s"${r.pid} -> ${r.seqNr}").mkString(", "))
-          if (state.compareAndSet(oldState, evictedNewState)) {
-            slices.foreach(s => triggerDeletionPerSlice.put(s, TRUE))
-            cleanupInflight(evictedNewState)
-            FutureDone
-          } else {
-            // concurrent update
-            // the offsets have already been successfully stored within this transaction so we can't
-            // retry entire saveTimestampOffsetInTx because that would result in unique constraint violation
-            if (canBeConcurrent) {
-              compareAndSwapRetry()
-            } else
-              throw new IllegalStateException(
-                s"$logPrefix Unexpected concurrent modification of state from saveOffset. " +
-                s"${dumpState(evictedNewState, getInflight())}")
-          }
-
-        }
+          SavedTimestampOffsets(filteredRecords, slices, latestTimestamp)
+        }(ExecutionContext.parasitic)
       }
     }
+  }
+
+  private def applySavedTimestampOffsets(saved: SavedTimestampOffsets): Done = {
+    saved.latestTimestamp.foreach(updateLatestSeen)
+    if (saved.filteredRecords.nonEmpty) {
+      def addRecordsAndEvict(old: State): State = {
+        val newState = old.add(saved.filteredRecords, settings.acceptSequenceNumberResetAfter)
+
+        val currentInflight = getInflight()
+        val evicted = saved.slices.foldLeft(newState) {
+          case (s, slice) =>
+            s.evict(
+              slice,
+              settings.timeWindow,
+              // Only persistence IDs that are not inflight are evictable,
+              // if only so that those persistence IDs can be removed from
+              // inflight... in the absence of further records from that
+              // persistence ID, the next store will evict (further records
+              // would make that persistence ID recent enough to not be evicted)
+              record => !currentInflight.contains(record.pid))
+        }
+        // If eviction removed a pid from this batch, advance saveCounter by 2 so any concurrent
+        // loadFromDao that read an older record before this save reloads instead of merging stale state.
+        val counterIncrement =
+          if (saved.filteredRecords.exists(r => !evicted.contains(r.pid))) 2L
+          else 1L
+        evicted.copy(saveCounter = old.saveCounter + counterIncrement)
+      }
+
+      val evictedNewState = state.updateAndGet(addRecordsAndEvict)
+      saved.slices.foreach(s => triggerDeletionPerSlice.put(s, TRUE))
+      cleanupInflight(evictedNewState)
+    }
+    Done
   }
 
   @tailrec private def cleanupInflight(newState: State): Unit = {
